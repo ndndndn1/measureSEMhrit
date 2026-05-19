@@ -143,6 +143,13 @@
   }
   .img-btn:hover { background: #252525; border-color: #3a3a3a; }
   .img-btn.active { background: #1f3a5f; border-color: #2f5fa0; color: #fff; }
+  .upload-img-btn {
+    margin-top: 4px;
+    color: #9bd05f;
+    border-style: dashed;
+    text-align: center;
+  }
+  .upload-img-btn:hover { background: #1a2a14; border-color: #4a6f2a; color: #c2e89a; }
 
   .slider-group { margin-bottom: 12px; }
   .slider-label {
@@ -683,6 +690,8 @@
     <aside class="panel sidebar">
       <div class="section-title">Image</div>
       <div class="image-selector" id="imageSelector"></div>
+      <button class="img-btn upload-img-btn" id="uploadImageBtn" title="Replace the current image or add a new one">＋ Upload image…</button>
+      <input type="file" id="uploadImageInput" accept="image/*" hidden>
 
       <details class="collapsible" id="section-adjustments">
         <summary>Adjustments</summary>
@@ -983,27 +992,65 @@ function loadImage(key, src) {
 
 // Image selector
 const selectorEl = document.getElementById('imageSelector');
-Object.keys(IMAGES).forEach(key => {
+
+function selectImage(key) {
+  if (!sourceData[key]) return;
+  state.current = key;
+  document.querySelectorAll('.img-btn[data-key]').forEach(b => b.classList.toggle('active', b.dataset.key === key));
+  // lines and rulers are kept in image-pixel coords; clear them when
+  // switching since dimensions may differ.
+  state.lines = [];
+  state.rulers = [];
+  state.selectedLineId = null;
+  // Cancel any in-progress calibration when switching images
+  if (state.calibrating) endCalibration();
+  render();
+  renderProfiles();
+  renderCdTable();
+  updateCalReadout();
+}
+
+function addImageButton(key, label) {
   const btn = document.createElement('button');
   btn.className = 'img-btn' + (key === state.current ? ' active' : '');
   btn.dataset.key = key;
-  btn.textContent = key + '.jpg';
-  btn.addEventListener('click', () => {
-    state.current = key;
-    document.querySelectorAll('.img-btn').forEach(b => b.classList.toggle('active', b.dataset.key === key));
-    // lines and rulers are kept in image-pixel coords; clear them when
-    // switching since dimensions may differ.
-    state.lines = [];
-    state.rulers = [];
-    state.selectedLineId = null;
-    // Cancel any in-progress calibration when switching images
-    if (state.calibrating) endCalibration();
-    render();
-    renderProfiles();
-    renderCdTable();
-    updateCalReadout();
-  });
+  btn.textContent = label || (key + '.jpg');
+  btn.addEventListener('click', () => selectImage(key));
   selectorEl.appendChild(btn);
+  return btn;
+}
+
+Object.keys(IMAGES).forEach(key => addImageButton(key));
+
+// ------- Image upload / replace -------
+const uploadBtn = document.getElementById('uploadImageBtn');
+const uploadInput = document.getElementById('uploadImageInput');
+uploadBtn.addEventListener('click', () => uploadInput.click());
+uploadInput.addEventListener('change', (e) => {
+  const file = e.target.files && e.target.files[0];
+  e.target.value = ''; // allow re-picking the same file later
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = async (ev) => {
+    const src = ev.target.result;
+    // Derive a unique key from the filename
+    const rawName = (file.name || 'image').replace(/\.[^.]+$/, '');
+    let key = rawName || 'image';
+    let n = 1;
+    while (IMAGES[key]) key = rawName + '-' + (++n);
+    IMAGES[key] = src;
+    try {
+      await loadImage(key, src);
+    } catch (err) {
+      delete IMAGES[key];
+      alert('Failed to load image: ' + (err && err.message ? err.message : err));
+      return;
+    }
+    addImageButton(key, file.name);
+    selectImage(key);
+  };
+  reader.onerror = () => alert('Failed to read the selected file.');
+  reader.readAsDataURL(file);
 });
 
 // ------- Image processing -------
@@ -2726,6 +2773,40 @@ overlayCanvas.addEventListener('mouseenter', () => {
   }
 });
 
+// Auto-place a marker on a freshly drawn line at the most likely edge,
+// using the same consensus edge detection shown in the profile panel.
+// Falls back to the maximum-gradient point if no edge passes the confidence
+// threshold, so the user always sees a marker after drawing.
+function autoPlaceMarker(ln) {
+  if (!state.processedData) return;
+  const samples = sampleLine(ln);
+  if (!samples || samples.length < 5) return;
+  const ed = state.edgeDetect;
+  const result = detectEdges(samples, {
+    sigma: ed.sigma,
+    thresholdLevel: ed.thresholdLevel,
+  });
+  let pick = null;
+  if (result.consensus && result.consensus.length) {
+    const above = result.consensus.filter(c => c.score >= ed.minScore);
+    pick = (above.length ? above : result.consensus)
+      .slice()
+      .sort((a, b) => b.score - a.score)[0];
+  }
+  if (!pick) {
+    // Fallback: maximum |gradient| location along the smoothed profile
+    const sm = result.smoothed;
+    let bestIdx = 0, bestMag = -1;
+    for (let i = 1; i < sm.length - 1; i++) {
+      const g = Math.abs(sm[i + 1] - sm[i - 1]);
+      if (g > bestMag) { bestMag = g; bestIdx = i; }
+    }
+    pick = { t: bestIdx / (sm.length - 1), idx: bestIdx };
+  }
+  const idx = Math.max(0, Math.min(result.smoothed.length - 1, Math.round(pick.idx)));
+  ln.marker = { t: pick.t, gray: Math.round(result.smoothed[idx] || 0) };
+}
+
 window.addEventListener('mouseup', (e) => {
   if (state.drawing) {
     const d = state.drawing;
@@ -2738,11 +2819,15 @@ window.addEventListener('mouseup', (e) => {
         const id = state.nextLineId++;
         const color = LINE_COLORS[state.nextColorIdx++ % LINE_COLORS.length];
         const name = 'L' + id;
-        state.lines.push({
+        const newLine = {
           id, name, color,
           x1: d.startX, y1: d.startY, x2: d.currentX, y2: d.currentY,
           marker: null,
-        });
+        };
+        // Auto-place the marker at the most likely edge (highest-confidence
+        // consensus edge) so the user starts with a sensible default.
+        autoPlaceMarker(newLine);
+        state.lines.push(newLine);
         state.selectedLineId = id;
         renderProfiles();
       } else if (kind === 'cd') {
